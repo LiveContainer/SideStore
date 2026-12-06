@@ -85,7 +85,11 @@ final class DownloadAppOperation: BasePipelineOperation<InstallAppOperationConte
                 }
             }
 
-            return try await self.download(appVersion ?? app)
+            let downloadedApp = try await self.download(appVersion ?? app)
+
+            self.context.bundleIdentifier = downloadedApp.bundleIdentifier
+            
+            return downloadedApp
             
         } catch let error as VerificationError where error.code == .iOSVersionNotSupported {
             let handler = self.context.handler.unsupportedVersionHandler

@@ -265,7 +265,7 @@ final class SharedPipelineContext: @unchecked Sendable
 
 class InstallAppOperationContext: PipelineOperationContext
 {
-    let bundleIdentifier: String
+    var bundleIdentifier: String
     var customBundleIdentifier: String?
     var customInfoPlistByBundleID: [String: [String: any Sendable]] = [:]
     var customEntitlementsByBundleID: [String: [String: any Sendable]] = [:]
