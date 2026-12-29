@@ -97,6 +97,15 @@ public enum AppConstants {
         public enum Servers {
             public static let defaultSource        = "https://servers.sidestore.io/servers.json"
             public static let defaultServerURL     = "https://ani.sidestore.io"
+            /// Servers known to run Apple's macOS library. Tried before the others, and used when no list could be loaded.
+            public static let preferredForSignIn   = [
+                "https://ani.sidestore.io",
+                "https://new.ani.sidestore.io",
+                "https://mac-ani.jkcoxson.com",
+                "https://ani.sidestore.app",
+                "https://ani.sidestore.zip",
+                "https://ani.846969.xyz"
+            ]
             public static let connectivityCheckURL = URL(string: "https://www.apple.com/library/test/success.html")!
         }
 
