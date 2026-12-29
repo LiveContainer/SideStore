@@ -71,6 +71,20 @@ jobs:
           # Local packages such as minimuxer also fetch binary targets.
           enable-network: "true"
 
+      - name: Provide lowercase OpenSSL headers for RemotePairingKit
+        shell: bash
+        working-directory: ${{ steps.xcode.outputs.root }}/work
+        run: |
+          # The guest filesystem distinguishes <openssl/...> from <OpenSSL/...>.
+          headers=SourcePackages/artifacts/remotepairingkit/OpenSSL/OpenSSL.xcframework/ios-arm64/OpenSSL.framework/Headers
+          mkdir -p ci-include
+          ln -sfn "../$headers" ci-include/openssl
+          if [[ ! -f ci-include/openssl/ssl.h ]]; then
+            echo "::error::Missing iOS arm64 OpenSSL header at /work/$headers/ssl.h"
+            exit 1
+          fi
+          echo 'HEADER_SEARCH_PATHS = $(inherited) /work/ci-include' > openssl.xcconfig
+
       - name: Cache guest build data
         if: "!contains(github.event.head_commit.message, '[--clean-build]')"
         uses: actions/cache@v6
@@ -96,6 +110,7 @@ jobs:
             -- /bin/bash -ec '
               cd /work/workspace
               make -B build XCODEBUILD_FLAGS="-destination generic/platform=iOS \
+                -xcconfig /work/openssl.xcconfig \
                 -derivedDataPath /work/DerivedData \
                 -clonedSourcePackagesDirPath /work/SourcePackages -skipPackageUpdates"
             ' 2>&1 | tee build/logs/build.log
