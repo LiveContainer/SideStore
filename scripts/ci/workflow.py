@@ -7,7 +7,8 @@ from pathlib import Path
 import time
 import json
 import re
-from posix import getcwd
+import plistlib
+from zipfile import ZipFile
 
 # REPO ROOT relative to script dir
 ROOT = Path(__file__).resolve().parents[2]
@@ -105,15 +106,32 @@ def get_bundle_id():     return query_build_setting("PRODUCT_BUNDLE_IDENTIFIER")
 def read_product_name(): return _read_dumped_build_setting("PRODUCT_NAME")
 def read_bundle_id():    return _read_dumped_build_setting("PRODUCT_BUNDLE_IDENTIFIER")
 
+def ipa_bundle_id(ipa_name):
+    # The Linux release job has the finished IPA but no Xcode installation.
+    with ZipFile(ROOT / ipa_name) as ipa:
+        info = plistlib.loads(ipa.read("Payload/SideStore.app/Info.plist"))
+    identifier = info["CFBundleIdentifier"]
+    if not re.fullmatch(r"[A-Za-z0-9.-]+", identifier):
+        raise SystemExit("Invalid CFBundleIdentifier in SideStore.ipa")
+    return identifier
+
+MARKETING_VERSION_SETTING = re.compile(r"^MARKETING_VERSION = (.+)$", re.MULTILINE)
+
 def get_marketing_version():
-    return runAndGet(f"grep MARKETING_VERSION {ROOT}/Build.xcconfig | sed -e 's/MARKETING_VERSION = //g'")
+    settings = (ROOT / "Build.xcconfig").read_text(encoding="utf-8")
+    match = MARKETING_VERSION_SETTING.search(settings)
+    if not match:
+        raise SystemExit("MARKETING_VERSION missing in Build.xcconfig")
+    return match.group(1).strip()
 
 def set_marketing_version(version):
-    run(
-        f"sed -E -i '' "
-        f"'s/^MARKETING_VERSION = .*/MARKETING_VERSION = {version}/' "
-        f"{ROOT}/Build.xcconfig"
+    path = ROOT / "Build.xcconfig"
+    settings, count = MARKETING_VERSION_SETTING.subn(
+        lambda _: f"MARKETING_VERSION = {version}", path.read_text(encoding="utf-8")
     )
+    if count != 1:
+        raise SystemExit("Expected one MARKETING_VERSION setting in Build.xcconfig")
+    path.write_text(settings, encoding="utf-8")
 
 
 def compute_normalized_version(marketing, build_num, short):
@@ -217,12 +235,15 @@ def tests_run(model):
 
 def encrypt_logs(name):
     pwd = getenv("BUILD_LOG_ZIP_PASSWORD")
-    cwd = getcwd()
-    if not pwd or not pwd.strip():
+    args = ["zip", "-r"]
+    if pwd.strip():
+        args.extend(["-P", pwd])
+    else:
         print("BUILD_LOG_ZIP_PASSWORD not set — logs will be uploaded UNENCRYPTED", file=sys.stderr)
-        run(f'cd {cwd}/build/logs && zip -r {cwd}/{name}.zip *')
-        return
-    run(f'cd {cwd}/build/logs && zip -e -P "{pwd}" {cwd}/{name}.zip *')
+    # Avoid printing the password via run() or a CalledProcessError.
+    result = subprocess.run([*args, str(ROOT / f"{name}.zip"), "."], cwd=ROOT / "build/logs")
+    if result.returncode:
+        raise SystemExit(f"Could not archive {name} (zip exited with {result.returncode})")
 
 # ----------------------------------------------------------
 # RELEASE NOTES
@@ -494,6 +515,7 @@ COMMANDS = {
     "dump-project-settings"   : (dump_project_settings,     0, ""),
     "read-product-name"       : (read_product_name,         0, ""),
     "read-bundle-id"          : (read_bundle_id,            0, ""),
+    "ipa-bundle-id"           : (ipa_bundle_id,             1, "<ipa>"),
 
     # ----------------------------------------------------------
     # CLEAN

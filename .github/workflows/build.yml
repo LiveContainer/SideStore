@@ -1,0 +1,209 @@
+name: Build SideStore on Linux ARM64
+
+on:
+  # Manual runs of this workflow only produce artifacts.
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      channel:
+        required: true
+        type: string
+    secrets:
+      BUILD_LOG_ZIP_PASSWORD:
+        required: false
+    outputs:
+      version:
+        value: ${{ jobs.build.outputs.version }}
+      short-commit:
+        value: ${{ jobs.build.outputs.short-commit }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      short-commit: ${{ steps.version.outputs.short-commit }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set build version
+        id: version
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          version=$(python3 scripts/ci/workflow.py get-marketing-version)
+          rev=$(python3 scripts/ci/workflow.py commit-id)
+          case "$CHANNEL" in
+            stable)
+              if [[ "$version" != "$GITHUB_REF_NAME" ]]; then
+                echo "::error::Build.xcconfig version $version does not match tag $GITHUB_REF_NAME"
+                exit 1
+              fi
+              ;;
+            pr)
+              rev=$(git rev-parse --short "$PR_HEAD")
+              version="$version-pr.$PR_NUMBER+$rev"
+              ;;
+            *)
+              version=$(python3 scripts/ci/workflow.py compute-normalized "$version" "$GITHUB_RUN_NUMBER" "$rev")
+              ;;
+          esac
+          python3 scripts/ci/workflow.py set-marketing-version "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "short-commit=$rev" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare Xcode 27.3 and Swift packages in iDroid
+        id: xcode
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@06cedbf79494d5093870bc0a1c5e0f9b0b9dceef # v1
+        with:
+          toolchain-sha256: c04a30720cd197c880d288b67346fccc023b634e8106d0053c4f115c22db745d
+          toolchain-extras-sha256: d3fcf4389ee0edd6821f0884a521d584800cf27ec87fbd7c8c39c7f52e9a3576
+          prepare-swiftpm: "true"
+          # Local packages such as minimuxer also fetch binary targets.
+          enable-network: "true"
+
+      - name: Cache guest build data
+        if: "!contains(github.event.head_commit.message, '[--clean-build]')"
+        uses: actions/cache@v6
+        with:
+          path: |
+            ${{ steps.xcode.outputs.root }}/work/DerivedData
+            ${{ steps.xcode.outputs.root }}/private/var/root/Library/Caches/org.swift.swiftpm
+          key: idroid-27.3-${{ hashFiles('AltStore.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}-${{ github.sha }}
+          restore-keys: |
+            idroid-27.3-${{ hashFiles('AltStore.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}-
+
+      - name: Archive SideStore for iOS
+        id: archive
+        shell: bash
+        env:
+          XCODE_RUNNER: ${{ steps.xcode.outputs.runner }}
+          ROOTFS: ${{ steps.xcode.outputs.root }}
+          IKERNEL: ${{ steps.xcode.outputs.ikernel }}
+        run: |
+          mkdir -p build/logs
+          rm -rf AltStore/Resources/Icons.xcassets/Modern/*
+          "$XCODE_RUNNER" --root "$ROOTFS" --ikernel "$IKERNEL" --timeout 5400 \
+            -- /bin/bash -ec '
+              cd /work/workspace
+              make -B build XCODEBUILD_FLAGS="-destination generic/platform=iOS \
+                -derivedDataPath /work/DerivedData \
+                -clonedSourcePackagesDirPath /work/SourcePackages -skipPackageUpdates"
+            ' 2>&1 | tee build/logs/build.log
+
+      - name: Unmount guest workspace
+        if: always() && steps.xcode.outputs.cleanup != ''
+        env:
+          CLEANUP: ${{ steps.xcode.outputs.cleanup }}
+        run: bash "$CLEANUP"
+
+      - name: Sign and package IPA and debug symbols on Linux
+        id: package
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          sudo apt-get install -y --no-install-recommends make zip unzip
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/bin/ldid" \
+            https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_linux_aarch64
+          echo "8878c8fb918b4047df94e703346913ba92d5901054095e3d5b7dfa192f9a624e  $RUNNER_TEMP/bin/ldid" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/bin/ldid"
+          export PATH="$RUNNER_TEMP/bin:$PATH"
+          make fakesign ipa 2>&1 | tee -a build/logs/build.log
+          python3 scripts/ci/workflow.py ipa-bundle-id SideStore.ipa
+          test -d SideStore.xcarchive/dSYMs/SideStore.app.dSYM
+          zip -qr9 SideStore.dSYMs.zip SideStore.xcarchive/dSYMs
+          ipa=SideStore.ipa
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            ipa="SideStore-$VERSION.ipa"
+            mv SideStore.ipa "$ipa"
+          fi
+          echo "ipa=$ipa" >> "$GITHUB_OUTPUT"
+
+      - name: Archive build logs
+        id: logs
+        if: "!cancelled() && steps.archive.outcome != 'skipped'"
+        env:
+          BUILD_LOG_ZIP_PASSWORD: ${{ secrets.BUILD_LOG_ZIP_PASSWORD }}
+        run: python3 scripts/ci/workflow.py encrypt-build
+
+      - uses: actions/upload-artifact@v7
+        if: "!cancelled() && steps.logs.outcome == 'success'"
+        with:
+          name: build-logs-${{ steps.version.outputs.version }}.zip
+          path: build-logs.zip
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: SideStore-${{ steps.version.outputs.version }}.ipa
+          path: ${{ steps.package.outputs.ipa }}
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: SideStore-${{ steps.version.outputs.version }}-dSYMs.zip
+          path: SideStore.dSYMs.zip
+          if-no-files-found: error
+
+  # iDroid is headless. Keep simulator tests opt-in on a macOS host.
+  simulator:
+    needs: build
+    if: >-
+      (inputs.channel == 'nightly' || inputs.channel == 'alpha') &&
+      vars.ENABLE_TESTS == '1' &&
+      (vars.ENABLE_TESTS_BUILD == '1' || vars.ENABLE_TESTS_RUN == '1')
+    runs-on: xcode-27
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      BUILD_SDK: iphonesimulator
+      SIMULATOR_DESTINATION: platform=iOS Simulator,name=iPhone 17,OS=27.2
+      MARKETING_VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Build tests
+        shell: bash
+        run: |
+          mkdir -p build/logs build/tests
+          make -B build-tests 2>&1 | tee build/logs/tests-build.log
+
+      - name: Archive test build logs
+        env:
+          BUILD_LOG_ZIP_PASSWORD: ${{ secrets.BUILD_LOG_ZIP_PASSWORD }}
+        run: python3 scripts/ci/workflow.py encrypt-tests-build
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tests-build-logs-${{ needs.build.outputs.short-commit }}.zip
+          path: tests-build-logs.zip
+
+      - name: Run tests
+        if: vars.ENABLE_TESTS_RUN == '1'
+        shell: bash
+        run: make run-tests 2>&1 | tee build/logs/tests-run.log
+
+      - name: Archive test run logs
+        if: vars.ENABLE_TESTS_RUN == '1'
+        env:
+          BUILD_LOG_ZIP_PASSWORD: ${{ secrets.BUILD_LOG_ZIP_PASSWORD }}
+        run: python3 scripts/ci/workflow.py encrypt-tests-run
+
+      - uses: actions/upload-artifact@v7
+        if: vars.ENABLE_TESTS_RUN == '1'
+        with:
+          name: tests-run-logs-${{ needs.build.outputs.short-commit }}.zip
+          path: tests-run-logs.zip

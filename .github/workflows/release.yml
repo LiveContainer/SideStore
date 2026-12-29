@@ -1,0 +1,90 @@
+name: Build and release SideStore
+
+on:
+  workflow_call:
+    inputs:
+      channel:
+        required: true
+        type: string
+    secrets:
+      BUILD_LOG_ZIP_PASSWORD:
+        required: false
+      CROSS_REPO_PUSH_KEY:
+        required: false
+
+jobs:
+  build:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
+    with:
+      channel: ${{ inputs.channel }}
+    secrets:
+      BUILD_LOG_ZIP_PASSWORD: ${{ secrets.BUILD_LOG_ZIP_PASSWORD }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      CHANNEL: ${{ inputs.channel }}
+      IS_STABLE: ${{ inputs.channel == 'stable' }}
+      RELEASE_TAG: ${{ inputs.channel == 'stable' && github.ref_name || inputs.channel }}
+      MARKETING_VERSION: ${{ needs.build.outputs.version }}
+      SHORT_COMMIT: ${{ needs.build.outputs.short-commit }}
+      DEPLOY: ${{ inputs.channel != 'stable' && secrets.CROSS_REPO_PUSH_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download release files
+        uses: actions/download-artifact@v8
+        with:
+          pattern: '*-${{ env.MARKETING_VERSION }}*'
+          merge-multiple: true
+          path: dist
+
+      - name: Generate metadata from the packaged app
+        run: |
+          # Only use version and revision values that match this checkout.
+          base=$(python3 scripts/ci/workflow.py get-marketing-version)
+          [[ "$SHORT_COMMIT" =~ ^[0-9a-f]{7,40}$ && "$GITHUB_SHA" == "$SHORT_COMMIT"* ]]
+          if [[ "$IS_STABLE" == true ]]; then
+            [[ "$MARKETING_VERSION" == "$base" && "$base" == "$RELEASE_TAG" ]]
+          else
+            [[ "$MARKETING_VERSION" =~ ^"$base"-[0-9]{8}".$GITHUB_RUN_NUMBER+$SHORT_COMMIT"$ ]]
+          fi
+          mv dist/{SideStore.ipa,SideStore.dSYMs.zip,build-logs.zip} .
+          LAST_SUCCESSFUL_COMMIT=$(python3 scripts/ci/workflow.py last-successful-commit "$IS_STABLE" "$CHANNEL")
+          BUNDLE_ID=$(python3 scripts/ci/workflow.py ipa-bundle-id SideStore.ipa)
+          python3 scripts/ci/workflow.py generate-metadata \
+            "$RELEASE_TAG" "$SHORT_COMMIT" "$MARKETING_VERSION" "$CHANNEL" \
+            "$BUNDLE_ID" SideStore.ipa "$LAST_SUCCESSFUL_COMMIT"
+
+      - uses: actions/checkout@v7
+        if: env.DEPLOY == 'true'
+        with:
+          repository: SideStore/apps-v2.json
+          ref: main
+          token: ${{ secrets.CROSS_REPO_PUSH_KEY }}
+          path: SideStore/apps-v2.json
+
+      - name: Deploy source metadata
+        if: env.DEPLOY == 'true'
+        run: |
+          python3 scripts/ci/workflow.py deploy \
+            SideStore/apps-v2.json _includes/source.json "$CHANNEL" "$MARKETING_VERSION"
+
+      - name: Upload release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_CHANNEL: ${{ inputs.channel == 'alpha' && 'nightly' || '' }}
+        run: |
+          name="${CHANNEL^}"
+          if [[ "$IS_STABLE" == true ]]; then
+            name="$RELEASE_TAG"
+          fi
+          python3 scripts/ci/workflow.py upload-release \
+            "$name" "$RELEASE_TAG" "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$UPSTREAM_CHANNEL" "$IS_STABLE"
