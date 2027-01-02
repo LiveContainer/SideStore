@@ -24,6 +24,11 @@ jobs:
   build:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
+    env:
+      IDROID_WORK: /tmp/idroid-work
+      IDROID_CACHE: /tmp/idroid-cache
+      TOOLCHAIN_SHA256: c04a30720cd197c880d288b67346fccc023b634e8106d0053c4f115c22db745d
+      TOOLCHAIN_EXTRAS_SHA256: d3fcf4389ee0edd6821f0884a521d584800cf27ec87fbd7c8c39c7f52e9a3576
     outputs:
       version: ${{ steps.version.outputs.version }}
       short-commit: ${{ steps.version.outputs.short-commit }}
@@ -61,22 +66,95 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "short-commit=$rev" >> "$GITHUB_OUTPUT"
 
-      - name: Prepare Xcode 27.3 and Swift packages in iDroid
+      # Keep the guest independent of app commits and Package.resolved. The
+      # workflow hash covers the action revision and both toolchain digests.
+      - name: Restore iDroid and Xcode 27.3
+        id: guest-cache
+        if: "!contains(github.event.head_commit.message, '[--clean-build]')"
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.IDROID_CACHE }}
+          key: idroid-guest-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/workflows/build.yml', 'scripts/ci/idroid-cache.bash') }}
+
+      - name: Unpack and verify cached guest
+        id: restore
+        if: steps.guest-cache.outputs.cache-hit == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/ci/idroid-cache.bash restore
+
+      - name: Prepare Xcode 27.3 in iDroid
         id: xcode
+        if: steps.restore.outcome != 'success'
         uses: owngoal-dev/xcodebuild-linux-action-arm64@06cedbf79494d5093870bc0a1c5e0f9b0b9dceef # v1
         with:
-          toolchain-sha256: c04a30720cd197c880d288b67346fccc023b634e8106d0053c4f115c22db745d
-          toolchain-extras-sha256: d3fcf4389ee0edd6821f0884a521d584800cf27ec87fbd7c8c39c7f52e9a3576
-          prepare-swiftpm: "true"
-          # Local packages such as minimuxer also fetch binary targets.
+          work-dir: ${{ env.IDROID_WORK }}
+          toolchain-sha256: ${{ env.TOOLCHAIN_SHA256 }}
+          toolchain-extras-sha256: ${{ env.TOOLCHAIN_EXTRAS_SHA256 }}
+          mount-workspace: "false"
           enable-network: "true"
 
-      - name: Provide lowercase OpenSSL headers for RemotePairingKit
+      # Snapshot before mounting the checkout or running any project code.
+      - name: Pack clean iDroid guest
+        id: pack
+        if: >-
+          steps.guest-cache.outputs.cache-primary-key != '' &&
+          steps.guest-cache.outputs.cache-hit != 'true' &&
+          github.event_name != 'pull_request'
+        continue-on-error: true
+        env:
+          XCODE_RUNNER: ${{ steps.xcode.outputs.runner }}
+        run: bash scripts/ci/idroid-cache.bash pack
+
+      - name: Save iDroid guest
+        if: steps.pack.outcome == 'success'
+        uses: actions/cache/save@v6
+        env:
+          # The guest archives are already compressed.
+          ZSTD_CLEVEL: "1"
+        with:
+          path: ${{ env.IDROID_CACHE }}
+          key: ${{ steps.guest-cache.outputs.cache-primary-key }}
+
+      - name: Cache Swift packages and binary targets
+        id: swiftpm
+        if: "!contains(github.event.head_commit.message, '[--clean-build]')"
+        uses: actions/cache@v6
+        with:
+          path: |
+            ${{ env.IDROID_WORK }}/root/work/SourcePackages
+            Dependencies/SideSign/.build
+            Dependencies/minimuxer/.build
+          key: idroid-swiftpm-27.3-${{ hashFiles('AltStore.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'Dependencies/*/Package.resolved', 'Dependencies/*/Package.swift') }}
+
+      - name: Prepare Swift packages and OpenSSL headers for RemotePairingKit
+        id: packages
         shell: bash
-        working-directory: ${{ steps.xcode.outputs.root }}/work
+        env:
+          XCODE_RUNNER: ${{ steps.xcode.outputs.runner || format('{0}/scripts/run-xcodebuild-linux.sh', env.IDROID_CACHE) }}
+          SWIFTPM_HIT: ${{ steps.swiftpm.outputs.cache-hit }}
         run: |
+          echo "runner=$XCODE_RUNNER" >> "$GITHUB_OUTPUT"
+          cd "$IDROID_WORK/root/work"
+          mkdir -p workspace
+          if mountpoint -q workspace; then exit 1; fi
+          sudo mount --bind "$GITHUB_WORKSPACE" workspace
+          trap 'sudo umount -- workspace' ERR
+          mount_id=$(findmnt -nro ID -M "$PWD/workspace")
+          echo "mount-id=$mount_id" >> "$GITHUB_OUTPUT"
+          trap - ERR
+
           # The guest filesystem distinguishes <openssl/...> from <OpenSSL/...>.
           headers=SourcePackages/artifacts/remotepairingkit/OpenSSL/OpenSSL.xcframework/ios-arm64/OpenSSL.framework/Headers
+          if [[ "$SWIFTPM_HIT" != true || ! -f "$headers/ssl.h" ||
+                ! -s SourcePackages/workspace-state.json ||
+                ! -s "$GITHUB_WORKSPACE/Dependencies/SideSign/.build/workspace-state.json" ||
+                ! -s "$GITHUB_WORKSPACE/Dependencies/minimuxer/.build/workspace-state.json" ]]; then
+            python3 "$(dirname "$XCODE_RUNNER")/prepare-swiftpm-offline.py" \
+              --root "$IDROID_WORK/root" --ikernel "$IDROID_WORK/build-ikernel/ikernel" \
+              --project-dir "$GITHUB_WORKSPACE" --guest-project-dir /work/workspace
+          fi
           mkdir -p ci-include
           ln -sfn "../$headers" ci-include/openssl
           if [[ ! -f ci-include/openssl/ssl.h ]]; then
@@ -90,8 +168,8 @@ jobs:
         uses: actions/cache@v6
         with:
           path: |
-            ${{ steps.xcode.outputs.root }}/work/DerivedData
-            ${{ steps.xcode.outputs.root }}/private/var/root/Library/Caches/org.swift.swiftpm
+            ${{ env.IDROID_WORK }}/root/work/DerivedData
+            ${{ env.IDROID_WORK }}/root/private/var/root/Library/Caches/org.swift.swiftpm
           key: idroid-27.3-${{ hashFiles('AltStore.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}-${{ github.sha }}
           restore-keys: |
             idroid-27.3-${{ hashFiles('AltStore.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}-
@@ -100,13 +178,11 @@ jobs:
         id: archive
         shell: bash
         env:
-          XCODE_RUNNER: ${{ steps.xcode.outputs.runner }}
-          ROOTFS: ${{ steps.xcode.outputs.root }}
-          IKERNEL: ${{ steps.xcode.outputs.ikernel }}
+          XCODE_RUNNER: ${{ steps.packages.outputs.runner }}
         run: |
           mkdir -p build/logs
           rm -rf AltStore/Resources/Icons.xcassets/Modern/*
-          "$XCODE_RUNNER" --root "$ROOTFS" --ikernel "$IKERNEL" --timeout 5400 \
+          "$XCODE_RUNNER" --root "$IDROID_WORK/root" --ikernel "$IDROID_WORK/build-ikernel/ikernel" --timeout 5400 \
             -- /bin/bash -ec '
               cd /work/workspace
               make -B build XCODEBUILD_FLAGS="-destination generic/platform=iOS \
@@ -116,10 +192,12 @@ jobs:
             ' 2>&1 | tee build/logs/build.log
 
       - name: Unmount guest workspace
-        if: always() && steps.xcode.outputs.cleanup != ''
+        if: always() && steps.packages.outputs.mount-id != ''
         env:
-          CLEANUP: ${{ steps.xcode.outputs.cleanup }}
-        run: bash "$CLEANUP"
+          XCODE_RUNNER: ${{ steps.packages.outputs.runner }}
+          mount_id: ${{ steps.packages.outputs.mount-id }}
+        run: |
+          target="$IDROID_WORK/root/work/workspace" bash "$(dirname "$XCODE_RUNNER")/unmount-workspace.sh"
 
       - name: Sign and package IPA and debug symbols on Linux
         id: package
